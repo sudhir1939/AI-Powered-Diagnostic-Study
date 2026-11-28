@@ -6,6 +6,7 @@ import requests
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from backend.database import CHROMA_DIR
 
 load_dotenv()
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -21,7 +22,7 @@ client = genai.Client(
     http_options=types.HttpOptions(timeout=30000),
 )
 
-chroma_client = chromadb.PersistentClient(path="./storage/chroma_db")
+chroma_client = chromadb.PersistentClient(path=str(CHROMA_DIR))
 
 
 class GeminiGenerationError(RuntimeError):

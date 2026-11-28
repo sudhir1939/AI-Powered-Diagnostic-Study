@@ -1,13 +1,23 @@
 import os
 from datetime import datetime, timezone
+from pathlib import Path
 from sqlalchemy import create_engine, Column, Integer, String, Float, Text, DateTime, ForeignKey
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-os.makedirs("./storage/uploads", exist_ok=True)
-os.makedirs("./storage/chroma_db", exist_ok=True)
+STORAGE_DIR = Path(os.getenv("STORAGE_DIR", "storage"))
+UPLOADS_DIR = STORAGE_DIR / "uploads"
+CHROMA_DIR = STORAGE_DIR / "chroma_db"
+DATABASE_PATH = STORAGE_DIR / "study_app.db"
 
-DATABASE_URL = "sqlite:///./storage/study_app.db"
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+os.makedirs(UPLOADS_DIR, exist_ok=True)
+os.makedirs(CHROMA_DIR, exist_ok=True)
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+if DATABASE_URL is None:
+    DATABASE_URL = f"sqlite:///{DATABASE_PATH.as_posix()}"
+
+connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite:") else {}
+engine = create_engine(DATABASE_URL, connect_args=connect_args)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 

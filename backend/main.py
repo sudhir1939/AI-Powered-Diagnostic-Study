@@ -5,7 +5,16 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, Field
 
-from backend.database import init_db, SessionLocal, User, Document, Topic, QuizAttempt, RevisionPlan
+from backend.database import (
+    UPLOADS_DIR,
+    init_db,
+    SessionLocal,
+    User,
+    Document,
+    Topic,
+    QuizAttempt,
+    RevisionPlan,
+)
 from backend.ingestion import extract_chunks_with_metadata
 from backend.rag_engine import (
     GeminiGenerationError,
@@ -37,6 +46,11 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
 
 class LoginReq(BaseModel):
@@ -78,11 +92,11 @@ async def upload_document(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
-    save_path = f"./storage/uploads/{user_id}_{file.filename}"
+    save_path = UPLOADS_DIR / f"{user_id}_{file.filename}"
     with open(save_path, "wb") as f:
         f.write(await file.read())
 
-    chunks = extract_chunks_with_metadata(save_path, file.filename, doc_type)
+    chunks = extract_chunks_with_metadata(str(save_path), file.filename, doc_type)
     count = index_chunks(user_id, chunks)
 
     db.add(Document(user_id=user_id, filename=file.filename, doc_type=doc_type))
