@@ -1,12 +1,31 @@
 import logging
 import json
-from fastapi import FastAPI, UploadFile, File, Form, Depends, HTTPException, Request
+import os
+import tempfile
+from pathlib import Path
+from fastapi import (
+    FastAPI,
+    UploadFile,
+    File,
+    Form,
+    Depends,
+    Header,
+    HTTPException,
+    Request,
+)
 from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, Field
 
+from backend.auth import (
+    InvalidAccessToken,
+    create_access_token,
+    hash_password,
+    read_access_token,
+    verify_password,
+)
 from backend.database import (
-    UPLOADS_DIR,
     init_db,
     SessionLocal,
     User,
@@ -32,6 +51,21 @@ from backend.diagnostic import (
 init_db()
 app = FastAPI(title="GapFinder AI API")
 logger = logging.getLogger(__name__)
+MAX_UPLOAD_BYTES = 4 * 1024 * 1024
+allowed_origins = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv(
+        "FRONTEND_URL",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if origin.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.exception_handler(GeminiGenerationError)
@@ -48,6 +82,30 @@ def get_db():
         db.close()
 
 
+def get_current_user(
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> User:
+    scheme, separator, token = (authorization or "").partition(" ")
+    if not separator or scheme.lower() != "bearer" or not token:
+        raise HTTPException(status_code=401, detail="A valid login is required.")
+
+    try:
+        user_id = read_access_token(token)
+    except InvalidAccessToken as error:
+        raise HTTPException(status_code=401, detail=str(error)) from error
+
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=401, detail="The account for this token no longer exists.")
+    return user
+
+
+def ensure_user_access(requested_user_id: int, current_user: User):
+    if requested_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="You cannot access another student's data.")
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -56,6 +114,12 @@ def health():
 class LoginReq(BaseModel):
     email: str
     password: str
+
+
+class RegisterReq(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    email: str = Field(min_length=3, max_length=255)
+    password: str = Field(min_length=8, max_length=128)
 
 
 class QuizSubmitReq(BaseModel):
@@ -79,10 +143,42 @@ class ChatReq(BaseModel):
 
 @app.post("/login")
 def login(req: LoginReq, db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.email == req.email, User.password == req.password).first()
-    if not user:
+    email = req.email.strip().lower()
+    user = db.query(User).filter(User.email == email).first()
+    if not user or not verify_password(req.password, user.password):
         raise HTTPException(status_code=401, detail="Invalid credentials")
-    return {"user_id": user.id, "name": user.name, "email": user.email}
+    if not user.password.startswith("pbkdf2_sha256$"):
+        user.password = hash_password(req.password)
+        db.commit()
+    return {
+        "user_id": user.id,
+        "name": user.name,
+        "email": user.email,
+        "access_token": create_access_token(user.id),
+    }
+
+
+@app.post("/register")
+def register(req: RegisterReq, db: Session = Depends(get_db)):
+    email = req.email.strip().lower()
+    name = req.name.strip()
+    if "@" not in email:
+        raise HTTPException(status_code=422, detail="Enter a valid email address.")
+    if not name:
+        raise HTTPException(status_code=422, detail="Enter your name.")
+    if db.query(User).filter(User.email == email).first():
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+
+    user = User(email=email, password=hash_password(req.password), name=name)
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return {
+        "user_id": user.id,
+        "name": user.name,
+        "email": user.email,
+        "access_token": create_access_token(user.id),
+    }
 
 
 @app.post("/upload")
@@ -91,21 +187,43 @@ async def upload_document(
     doc_type: str = Form(...),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    save_path = UPLOADS_DIR / f"{user_id}_{file.filename}"
-    with open(save_path, "wb") as f:
-        f.write(await file.read())
+    ensure_user_access(user_id, current_user)
+    filename = file.filename or "uploaded-material.txt"
+    suffix = Path(filename).suffix
+    if suffix.lower() not in {".pdf", ".txt"}:
+        raise HTTPException(status_code=415, detail="Upload a PDF or TXT file.")
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Files must be 4 MB or smaller on this deployment.",
+        )
 
-    chunks = extract_chunks_with_metadata(str(save_path), file.filename, doc_type)
-    count = index_chunks(user_id, chunks)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp_file:
+            temp_path = temp_file.name
+            temp_file.write(content)
+        chunks = extract_chunks_with_metadata(temp_path, filename, doc_type)
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
 
-    db.add(Document(user_id=user_id, filename=file.filename, doc_type=doc_type))
+    count = index_chunks(user_id, chunks, db=db)
+    db.add(Document(user_id=user_id, filename=filename, doc_type=doc_type))
     db.commit()
-    return {"filename": file.filename, "doc_type": doc_type, "chunks_indexed": count}
+    return {"filename": filename, "doc_type": doc_type, "chunks_indexed": count}
 
 
 @app.post("/build-topic-map/{user_id}")
-def build_topic_map(user_id: int, db: Session = Depends(get_db)):
+def build_topic_map(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    ensure_user_access(user_id, current_user)
     topics_data = extract_syllabus_and_weightage(user_id)
     if not topics_data:
         raise HTTPException(status_code=400, detail="Upload a syllabus first.")
@@ -132,7 +250,12 @@ def build_topic_map(user_id: int, db: Session = Depends(get_db)):
 
 
 @app.get("/topics/{user_id}")
-def get_topics(user_id: int, db: Session = Depends(get_db)):
+def get_topics(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    ensure_user_access(user_id, current_user)
     topics = db.query(Topic).filter(Topic.user_id == user_id).all()
     return [
         {"id": t.id, "name": t.name, "subtopics": t.subtopics, "past_paper_frequency": t.past_paper_frequency}
@@ -141,7 +264,13 @@ def get_topics(user_id: int, db: Session = Depends(get_db)):
 
 
 @app.get("/quiz/{user_id}/{topic_id}")
-def get_quiz(user_id: int, topic_id: int, db: Session = Depends(get_db)):
+def get_quiz(
+    user_id: int,
+    topic_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    ensure_user_access(user_id, current_user)
     topic = db.query(Topic).filter(Topic.id == topic_id, Topic.user_id == user_id).first()
     if not topic:
         raise HTTPException(status_code=404, detail="Topic not found")
@@ -150,7 +279,12 @@ def get_quiz(user_id: int, topic_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/quiz/submit")
-def submit_quiz(req: QuizSubmitReq, db: Session = Depends(get_db)):
+def submit_quiz(
+    req: QuizSubmitReq,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    ensure_user_access(req.user_id, current_user)
     correct = 0
     feedback = []
     missed = []
@@ -194,7 +328,16 @@ def submit_quiz(req: QuizSubmitReq, db: Session = Depends(get_db)):
 
 
 @app.get("/gap-report/{user_id}")
-def get_gap_report(user_id: int, db: Session = Depends(get_db)):
+def get_gap_report(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    ensure_user_access(user_id, current_user)
+    return {"gap_report": _build_gap_report(db, user_id)}
+
+
+def _build_gap_report(db: Session, user_id: int) -> list[dict]:
     topics = db.query(Topic).filter(Topic.user_id == user_id).all()
     report = []
 
@@ -221,7 +364,7 @@ def get_gap_report(user_id: int, db: Session = Depends(get_db)):
         })
 
     report.sort(key=lambda x: x["priority_score"], reverse=True)
-    return {"gap_report": report}
+    return report
 
 
 def _refresh_saved_revision_plan(db: Session, user_id: int):
@@ -234,7 +377,7 @@ def _refresh_saved_revision_plan(db: Session, user_id: int):
     if not saved_plan:
         return None
 
-    gap_data = get_gap_report(user_id, db)["gap_report"]
+    gap_data = _build_gap_report(db, user_id)
     plan = build_adaptive_plan(gap_data, saved_plan.days, saved_plan.hours_per_day)
     saved_plan.plan_json = json.dumps(plan)
     db.commit()
@@ -242,13 +385,22 @@ def _refresh_saved_revision_plan(db: Session, user_id: int):
 
 
 @app.get("/revision-plan/{user_id}")
-def get_revision_plan(user_id: int, db: Session = Depends(get_db)):
+def get_revision_plan(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    ensure_user_access(user_id, current_user)
     return {"plan": _refresh_saved_revision_plan(db, user_id)}
 
-
 @app.post("/revision-plan")
-def create_revision_plan(req: PlanReq, db: Session = Depends(get_db)):
-    gap_data = get_gap_report(req.user_id, db)["gap_report"]
+def create_revision_plan(
+    req: PlanReq,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    ensure_user_access(req.user_id, current_user)
+    gap_data = _build_gap_report(db, req.user_id)
     plan = build_adaptive_plan(gap_data, req.days, req.hours_per_day)
 
     saved_plan = (
@@ -273,12 +425,21 @@ def create_revision_plan(req: PlanReq, db: Session = Depends(get_db)):
 
 
 @app.post("/chat")
-def grounded_chat(req: ChatReq):
+def grounded_chat(
+    req: ChatReq,
+    current_user: User = Depends(get_current_user),
+):
+    ensure_user_access(req.user_id, current_user)
     return generate_grounded_chat(req.user_id, req.topic_name, req.question)
 
 
 @app.get("/progress/{user_id}")
-def get_progress(user_id: int, db: Session = Depends(get_db)):
+def get_progress(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    ensure_user_access(user_id, current_user)
     attempts = (
         db.query(QuizAttempt)
         .filter(QuizAttempt.user_id == user_id)

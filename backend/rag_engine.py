@@ -1,15 +1,17 @@
 import os
-import uuid
 import json
-import chromadb
+import math
 import requests
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from backend.database import CHROMA_DIR
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+from backend.database import MaterialChunk, SessionLocal, VECTOR_DIMENSIONS
 
 load_dotenv()
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+EMBEDDING_MODEL = "gemini-embedding-001"
 FALLBACK_MODELS = list(dict.fromkeys([
     MODEL_NAME,
     "gemini-3.1-flash-lite",
@@ -22,56 +24,152 @@ client = genai.Client(
     http_options=types.HttpOptions(timeout=30000),
 )
 
-chroma_client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-
 
 class GeminiGenerationError(RuntimeError):
     pass
 
 
-def get_user_collection(user_id: int):
-    return chroma_client.get_or_create_collection(name=f"user_{user_id}_materials")
+def _embed_texts(texts: list[str], task_type: str) -> list[list[float]]:
+    vectors = []
+    for start in range(0, len(texts), 100):
+        response = client.models.embed_content(
+            model=EMBEDDING_MODEL,
+            contents=texts[start : start + 100],
+            config=types.EmbedContentConfig(
+                task_type=task_type,
+                output_dimensionality=VECTOR_DIMENSIONS,
+            ),
+        )
+        vectors.extend([embedding.values for embedding in response.embeddings or []])
+
+    if len(vectors) != len(texts):
+        raise GeminiGenerationError("Gemini returned an incomplete set of embeddings.")
+    return vectors
 
 
-def index_chunks(user_id: int, chunks: list[dict]):
-    col = get_user_collection(user_id)
+def index_chunks(user_id: int, chunks: list[dict], db: Session | None = None):
     if not chunks:
         return 0
-    ids = [str(uuid.uuid4()) for _ in chunks]
-    docs = [c["text"] for c in chunks]
-    metas = [c["metadata"] for c in chunks]
-    col.add(ids=ids, documents=docs, metadatas=metas)
+
+    owns_session = db is None
+    db = db or SessionLocal()
+    try:
+        embeddings = _embed_texts(
+            [chunk["text"] for chunk in chunks],
+            task_type="RETRIEVAL_DOCUMENT",
+        )
+        db.add_all([
+            MaterialChunk(
+                user_id=user_id,
+                content=chunk["text"],
+                doc_type=chunk["metadata"]["doc_type"],
+                source_filename=chunk["metadata"]["filename"],
+                page_number=chunk["metadata"]["page"],
+                embedding=embedding,
+            )
+            for chunk, embedding in zip(chunks, embeddings)
+        ])
+        if owns_session:
+            db.commit()
+    except Exception:
+        if owns_session:
+            db.rollback()
+        raise
+    finally:
+        if owns_session:
+            db.close()
     return len(chunks)
 
 
-# ==========================================
-# STAGE A: DETERMINISTIC RETRIEVAL (NO LLM)
-# ==========================================
 def retrieve_context(user_id: int, query: str, doc_type: str = "notes", top_k: int = 4) -> list[dict]:
-    col = get_user_collection(user_id)
-    if col.count() == 0:
-        return []
-    results = col.query(
-        query_texts=[query],
-        n_results=top_k,
-        where={"doc_type": doc_type},
-    )
-    blocks = []
-    if results["documents"] and results["documents"][0]:
-        for doc, meta in zip(results["documents"][0], results["metadatas"][0]):
-            blocks.append({
-                "content": doc,
-                "citation": f"{meta['filename']}, Page {meta['page']}",
-            })
-    return blocks
+    db = SessionLocal()
+    try:
+        has_chunks = (
+            db.query(MaterialChunk.id)
+            .filter(
+                MaterialChunk.user_id == user_id,
+                MaterialChunk.doc_type == doc_type,
+            )
+            .first()
+        )
+        if not has_chunks:
+            return []
+
+        query_embedding = _embed_texts([query], task_type="RETRIEVAL_QUERY")[0]
+        if db.bind.dialect.name == "postgresql":
+            rows = db.execute(
+                text(
+                    "SELECT content, source_filename, page_number "
+                    "FROM material_chunks "
+                    "WHERE user_id = :user_id AND doc_type = :doc_type "
+                    "ORDER BY embedding OPERATOR(extensions.<=>) "
+                    "CAST(:embedding AS extensions.vector) "
+                    "LIMIT :top_k"
+                ),
+                {
+                    "user_id": user_id,
+                    "doc_type": doc_type,
+                    "embedding": json.dumps(query_embedding),
+                    "top_k": top_k,
+                },
+            ).mappings()
+            return [
+                {
+                    "content": row["content"],
+                    "citation": f"{row['source_filename']}, Page {row['page_number']}",
+                }
+                for row in rows
+            ]
+
+        chunks = (
+            db.query(MaterialChunk)
+            .filter(
+                MaterialChunk.user_id == user_id,
+                MaterialChunk.doc_type == doc_type,
+            )
+            .all()
+        )
+        chunks.sort(
+            key=lambda chunk: _cosine_similarity(chunk.embedding, query_embedding),
+            reverse=True,
+        )
+        return [
+            {
+                "content": chunk.content,
+                "citation": f"{chunk.source_filename}, Page {chunk.page_number}",
+            }
+            for chunk in chunks[:top_k]
+        ]
+    finally:
+        db.close()
 
 
 def get_all_chunks_by_type(user_id: int, doc_type: str) -> list[str]:
-    col = get_user_collection(user_id)
-    if col.count() == 0:
-        return []
-    results = col.get(where={"doc_type": doc_type})
-    return results.get("documents", [])
+    db = SessionLocal()
+    try:
+        return [
+            content
+            for (content,) in (
+                db.query(MaterialChunk.content)
+                .filter(
+                    MaterialChunk.user_id == user_id,
+                    MaterialChunk.doc_type == doc_type,
+                )
+                .order_by(MaterialChunk.id)
+                .all()
+            )
+        ]
+    finally:
+        db.close()
+
+
+def _cosine_similarity(left: list[float], right: list[float]) -> float:
+    dot_product = sum(a * b for a, b in zip(left, right))
+    left_norm = math.sqrt(sum(value * value for value in left))
+    right_norm = math.sqrt(sum(value * value for value in right))
+    if not left_norm or not right_norm:
+        return 0.0
+    return dot_product / (left_norm * right_norm)
 
 
 # ==========================================
