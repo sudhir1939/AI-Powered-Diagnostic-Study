@@ -1,0 +1,4 @@
+Q1. State the First Law of Thermodynamics and derive the work done in an adiabatic process.
+Q2. Explain why entropy increases in an irreversible process.
+Q3. Apply Gauss's Law to find the electric field outside a uniformly charged sphere.
+Q4. State Snell's Law and calculate the angle of refraction when light enters glass.

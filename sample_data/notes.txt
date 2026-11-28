@@ -1,0 +1,5 @@
+Thermodynamics: The First Law states that energy cannot be created or destroyed (ΔU = Q - W). In an adiabatic process, no heat is exchanged with the surroundings (Q = 0), so ΔU = -W. Entropy measures disorder in an isolated system and always increases in spontaneous processes.
+
+Electrostatics: Coulomb's Law gives the force between two point charges as F = k * q1 * q2 / r^2. Gauss's Law states that total electric flux through a closed surface equals enclosed charge divided by permittivity (Φ = Q_enc / ε0).
+
+Optics: Snell's Law relates angles of incidence and refraction via n1 * sin(θ1) = n2 * sin(θ2). Constructive interference occurs when path difference is an integer multiple of wavelength (mλ).
