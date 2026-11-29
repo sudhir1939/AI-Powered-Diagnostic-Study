@@ -49,53 +49,6 @@ and citations; the original PDF/TXT is not retained.
 5. Open `http://localhost:3000`. Demo login: **`student@demo.com` /
    `demo123`**. You can also create a separate student account.
 
-## Deploy for free
-
-The UI and API need separate Vercel projects because the UI is Next.js and the
-API is FastAPI. Both projects can use the same GitHub repository. Supabase Free
-provides the durable Postgres database and pgvector extension.
-
-### 1. Prepare Supabase
-
-1. Create a Supabase project on its free tier.
-2. In **SQL Editor**, run the contents of [`supabase/setup.sql`](./supabase/setup.sql)
-   to enable pgvector in the `extensions` schema.
-3. Open **Connect** and copy the **Transaction pooler** connection string.
-   The pooler is suitable for serverless functions. Keep the password private.
-
-### 2. Deploy the API to Vercel
-
-1. Import the GitHub repository as a new Vercel project.
-2. Set **Root Directory** to the repository root (the folder containing
-   `app.py` and `requirements.txt`).
-3. Add these environment variables to the API project:
-   - `DATABASE_URL`: the Supabase Transaction pooler URL.
-   - `GEMINI_API_KEY`: your Gemini key.
-   - `TOKEN_SECRET`: a unique, long random secret.
-   - `FRONTEND_URL`: set after the frontend has its Vercel URL.
-   - `GEMINI_MODEL`: `gemini-3.5-flash-lite` (optional).
-4. Deploy and verify `https://<api-project>.vercel.app/health` returns
-   `{"status":"ok"}`.
-
-The API creates its tables and demo account on startup. Use a Supabase pooler
-URL, not a local SQLite path. The app accepts PDF/TXT uploads up to 4 MB to fit
-Vercel's request limits.
-
-### 3. Deploy the UI to Vercel
-
-1. Import the same GitHub repository again as a second Vercel project.
-2. Set **Root Directory** to `web`.
-3. Add `NEXT_PUBLIC_API_BASE_URL` with the deployed API URL, for example
-   `https://<api-project>.vercel.app`.
-4. Deploy and open the frontend URL.
-5. Add that exact frontend origin as `FRONTEND_URL` in the API project's
-   environment variables, then redeploy the API.
-
-Keep `GEMINI_API_KEY`, `DATABASE_URL`, and `TOKEN_SECRET` only in the API
-project's environment. `NEXT_PUBLIC_API_BASE_URL` is public and belongs only
-in the frontend project. Free-tier quotas and limits are controlled by Vercel,
-Supabase, and Gemini and may change.
-
 ## Tests
 
 From the repository root:
