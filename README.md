@@ -1,5 +1,7 @@
 # GapFinder AI
 
+Live app: https://ai-powered-diagnostic-study-f1af.vercel.app/
+
 GapFinder turns a student's uploaded course material into a diagnosis, cited
 practice questions, an adaptive revision plan, and a progress history. The
 Next.js interface and FastAPI API are deployed as two Vercel projects; Supabase
