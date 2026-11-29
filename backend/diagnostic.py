@@ -1,3 +1,5 @@
+from sqlalchemy.orm import Session
+
 from backend.rag_engine import (
     retrieve_context,
     get_all_chunks_by_type,
@@ -5,12 +7,15 @@ from backend.rag_engine import (
 )
 
 
-def extract_syllabus_and_weightage(user_id: int) -> list[dict]:
-    syllabus_chunks = get_all_chunks_by_type(user_id, "syllabus")
+def extract_syllabus_and_weightage(
+    user_id: int,
+    db: Session | None = None,
+) -> list[dict]:
+    syllabus_chunks = get_all_chunks_by_type(user_id, "syllabus", db=db)
     if not syllabus_chunks:
         return []
 
-    past_chunks = get_all_chunks_by_type(user_id, "past_paper")
+    past_chunks = get_all_chunks_by_type(user_id, "past_paper", db=db)
     syllabus_text = "\n".join(syllabus_chunks)
     past_paper_text = "\n".join(past_chunks) if past_chunks else "Not provided."
     prompt = f"""
@@ -32,8 +37,19 @@ def extract_syllabus_and_weightage(user_id: int) -> list[dict]:
     return topics
 
 
-def generate_diagnostic_quiz(user_id: int, topic_name: str, num_questions: int = 3) -> list[dict]:
-    blocks = retrieve_context(user_id, topic_name, doc_type="notes", top_k=4)
+def generate_diagnostic_quiz(
+    user_id: int,
+    topic_name: str,
+    num_questions: int = 3,
+    db: Session | None = None,
+) -> list[dict]:
+    blocks = retrieve_context(
+        user_id,
+        topic_name,
+        doc_type="notes",
+        top_k=4,
+        db=db,
+    )
     if not blocks:
         return []
 

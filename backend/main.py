@@ -224,7 +224,7 @@ def build_topic_map(
     current_user: User = Depends(get_current_user),
 ):
     ensure_user_access(user_id, current_user)
-    topics_data = extract_syllabus_and_weightage(user_id)
+    topics_data = extract_syllabus_and_weightage(user_id, db=db)
     if not topics_data:
         raise HTTPException(status_code=400, detail="Upload a syllabus first.")
 
@@ -274,7 +274,12 @@ def get_quiz(
     topic = db.query(Topic).filter(Topic.id == topic_id, Topic.user_id == user_id).first()
     if not topic:
         raise HTTPException(status_code=404, detail="Topic not found")
-    questions = generate_diagnostic_quiz(user_id, topic.name, num_questions=3)
+    questions = generate_diagnostic_quiz(
+        user_id,
+        topic.name,
+        num_questions=3,
+        db=db,
+    )
     return {"topic_id": topic.id, "topic_name": topic.name, "questions": questions}
 
 
@@ -427,10 +432,16 @@ def create_revision_plan(
 @app.post("/chat")
 def grounded_chat(
     req: ChatReq,
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     ensure_user_access(req.user_id, current_user)
-    return generate_grounded_chat(req.user_id, req.topic_name, req.question)
+    return generate_grounded_chat(
+        req.user_id,
+        req.topic_name,
+        req.question,
+        db=db,
+    )
 
 
 @app.get("/progress/{user_id}")

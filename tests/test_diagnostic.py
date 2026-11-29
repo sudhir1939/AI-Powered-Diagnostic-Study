@@ -1,5 +1,6 @@
 import unittest
 from unittest.mock import patch
+from unittest.mock import sentinel
 
 from backend.diagnostic import (
     build_adaptive_plan,
@@ -92,6 +93,19 @@ class AdaptivePlanTests(unittest.TestCase):
         self.assertEqual(topics[0]["past_paper_frequency"], 2)
         self.assertIn("Syllabus content", generate.call_args.args[0])
         self.assertIn("Past paper content", generate.call_args.args[0])
+
+    def test_topic_map_reuses_the_request_database_session(self):
+        with patch(
+            "backend.diagnostic.get_all_chunks_by_type",
+            side_effect=[["Syllabus content"], ["Past paper content"]],
+        ) as get_chunks, patch("backend.diagnostic.generate_json", return_value=[]):
+            extract_syllabus_and_weightage(user_id=1, db=sentinel.request_db)
+
+        self.assertEqual(get_chunks.call_count, 2)
+        self.assertTrue(all(
+            call.kwargs["db"] is sentinel.request_db
+            for call in get_chunks.call_args_list
+        ))
 
 
 if __name__ == "__main__":

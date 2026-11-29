@@ -81,8 +81,16 @@ def index_chunks(user_id: int, chunks: list[dict], db: Session | None = None):
     return len(chunks)
 
 
-def retrieve_context(user_id: int, query: str, doc_type: str = "notes", top_k: int = 4) -> list[dict]:
-    db = SessionLocal()
+def retrieve_context(
+    user_id: int,
+    query: str,
+    doc_type: str = "notes",
+    top_k: int = 4,
+    db: Session | None = None,
+) -> list[dict]:
+    owns_session = db is None
+    if db is None:
+        db = SessionLocal()
     try:
         has_chunks = (
             db.query(MaterialChunk.id)
@@ -141,11 +149,18 @@ def retrieve_context(user_id: int, query: str, doc_type: str = "notes", top_k: i
             for chunk in chunks[:top_k]
         ]
     finally:
-        db.close()
+        if owns_session:
+            db.close()
 
 
-def get_all_chunks_by_type(user_id: int, doc_type: str) -> list[str]:
-    db = SessionLocal()
+def get_all_chunks_by_type(
+    user_id: int,
+    doc_type: str,
+    db: Session | None = None,
+) -> list[str]:
+    owns_session = db is None
+    if db is None:
+        db = SessionLocal()
     try:
         return [
             content
@@ -160,7 +175,8 @@ def get_all_chunks_by_type(user_id: int, doc_type: str) -> list[str]:
             )
         ]
     finally:
-        db.close()
+        if owns_session:
+            db.close()
 
 
 def _cosine_similarity(left: list[float], right: list[float]) -> float:
@@ -213,9 +229,20 @@ def generate_json(prompt: str):
     return json.loads(resp.text)
 
 
-def generate_grounded_chat(user_id: int, topic_name: str, question: str) -> dict:
+def generate_grounded_chat(
+    user_id: int,
+    topic_name: str,
+    question: str,
+    db: Session | None = None,
+) -> dict:
     # Stage A: Retrieve strictly from user's study notes
-    blocks = retrieve_context(user_id, f"{topic_name} {question}", doc_type="notes", top_k=4)
+    blocks = retrieve_context(
+        user_id,
+        f"{topic_name} {question}",
+        doc_type="notes",
+        top_k=4,
+        db=db,
+    )
     if not blocks:
         return {
             "answer": "Your uploaded study material does not cover this topic yet.",

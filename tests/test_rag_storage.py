@@ -84,6 +84,29 @@ class SupabaseCompatibleRagStorageTests(unittest.TestCase):
         )
         self.assertEqual(get_all_chunks_by_type(self.user_id, "syllabus"), [])
 
+    def test_rag_reads_reuse_the_request_database_session(self):
+        with self.session_factory() as db:
+            with patch(
+                "backend.rag_engine.SessionLocal",
+                side_effect=AssertionError(
+                    "RAG read opened an extra database session"
+                ),
+            ), patch(
+                "backend.rag_engine._embed_texts",
+                return_value=[[1.0, 0.0]],
+            ):
+                self.assertEqual(
+                    get_all_chunks_by_type(self.user_id, "notes", db=db),
+                    ["Electrostatics notes"],
+                )
+                result = retrieve_context(
+                    self.user_id,
+                    "electric field",
+                    db=db,
+                )
+
+        self.assertEqual(result[0]["content"], "Electrostatics notes")
+
     def test_index_chunks_persists_embedding_and_source(self):
         db = self.session_factory()
         chunk = {
